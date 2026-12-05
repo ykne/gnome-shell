@@ -1,3 +1,4 @@
+import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import GioUnix from 'gi://GioUnix';
 import GLib from 'gi://GLib';
@@ -40,6 +41,7 @@ import * as ShellMountOperation from './shellMountOperation.js';
 import * as TimeLimitsManager from '../misc/timeLimitsManager.js';
 import * as WindowManager from './windowManager.js';
 import * as Magnifier from './magnifier.js';
+import * as ModalDialog from './modalDialog.js';
 import * as XdndHandler from './xdndHandler.js';
 import * as KbdA11yDialog from './kbdA11yDialog.js';
 import * as LocatePointer from './locatePointer.js';
@@ -281,6 +283,16 @@ async function _initializeUI() {
     overview.init();
 
     new PointerA11yTimeout.PointerA11yTimeout();
+
+    global.display.connect('show-restart-message', (display, message) => {
+        showRestartMessage(message);
+        return true;
+    });
+
+    global.display.connect('restart', () => {
+        global.reexec_self();
+        return true;
+    });
 
     global.connect('locate-pointer', () => {
         locatePointer.show();
@@ -1013,6 +1025,32 @@ export function queueDeferredWork(workId) {
         });
         GLib.Source.set_name_by_id(_deferredTimeoutId, '[gnome-shell] _runAllDeferredWork');
     }
+}
+
+const RestartMessage = GObject.registerClass(
+class RestartMessage extends ModalDialog.ModalDialog {
+    _init(message) {
+        super._init({
+            shellReactive: true,
+            styleClass: 'restart-message',
+            shouldFadeIn: false,
+            destroyOnClose: true,
+        });
+
+        const label = new St.Label({
+            text: message,
+            x_align: Clutter.ActorAlign.CENTER,
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+
+        this.contentLayout.add_child(label);
+        this.buttonLayout.hide();
+    }
+});
+
+function showRestartMessage(message) {
+    const restartMessage = new RestartMessage(message);
+    restartMessage.open();
 }
 
 class AnimationsSettings {
