@@ -16,6 +16,7 @@
 #include <locale.h>
 
 #include <gio/gio.h>
+#include <glib-unix.h>
 #include <girepository/girepository.h>
 #include <meta/meta-backend.h>
 #include <meta/meta-context.h>
@@ -1058,6 +1059,47 @@ _shell_global_get_gjs_context (ShellGlobal *global)
  * http://bugzilla.gnome.org/show_bug.cgi?id=469231
  * http://bugzilla.gnome.org/show_bug.cgi?id=357585
  */
+
+/**
+ * shell_global_reexec_self:
+ * @global: A #ShellGlobal
+ *
+ * Restart the current process, e.g. for Alt+F2 "r" on X11.
+ */
+void
+shell_global_reexec_self (ShellGlobal *global)
+{
+  g_autoptr (GPtrArray) arr = NULL;
+  g_autofree char *buf = NULL;
+  g_autoptr (GError) error = NULL;
+  MetaContext *meta_context;
+  gsize len, i;
+
+  if (!g_file_get_contents ("/proc/self/cmdline", &buf, &len, &error))
+    {
+      g_warning ("failed to get /proc/self/cmdline: %s", error->message);
+      return;
+    }
+
+  arr = g_ptr_array_new ();
+  /* The cmdline file is NUL-separated */
+  for (i = 0; i < len; i += strlen (buf + i) + 1)
+    g_ptr_array_add (arr, buf + i);
+  g_ptr_array_add (arr, NULL);
+
+  /* Close all file descriptors other than stdin/stdout/stderr, otherwise
+   * they will leak and stay open after the exec. */
+  g_fdwalk_set_cloexec (3);
+
+  meta_context = shell_global_get_context (global);
+  meta_context_restore_rlimit_nofile (meta_context, NULL);
+
+  meta_display_close (shell_global_get_display (global),
+                      shell_global_get_current_time (global));
+
+  execvp (arr->pdata[0], (char **) arr->pdata);
+  g_warning ("failed to reexec: %s", g_strerror (errno));
+}
 
 /**
  * shell_global_notify_error:

@@ -91,6 +91,7 @@ GAppLaunchContext *
                                                  guint32       timestamp,
                                                  int           workspace);
 
+void     shell_global_reexec_self               (ShellGlobal  *global);
 void     shell_global_notify_error              (ShellGlobal  *global,
                                                  const char   *msg,
                                                  const char   *details);
