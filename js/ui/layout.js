@@ -859,7 +859,24 @@ export const LayoutManager = GObject.registerClass({
 
         this._queueUpdateRegions();
 
+        if (Meta.is_restart())
+            this._restoreFocusAfterRestart();
+
         this.emit('startup-complete');
+    }
+
+    _restoreFocusAfterRestart() {
+        // The focus was in the shell itself (the run dialog) when it was
+        // restarted, so none of the adopted windows ends up focused: give
+        // it back to the topmost one.
+        if (global.display.focus_window)
+            return;
+
+        const workspace = global.workspace_manager.get_active_workspace();
+        const [window] = global.display.get_tab_list(Meta.TabList.NORMAL, workspace)
+            .filter(w => !w.minimized);
+        if (window)
+            window.activate(global.get_current_time());
     }
 
     // setDummyCursorGeometry:
