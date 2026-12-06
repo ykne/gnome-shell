@@ -869,14 +869,40 @@ export const LayoutManager = GObject.registerClass({
         // The focus was in the shell itself (the run dialog) when it was
         // restarted, so none of the adopted windows ends up focused: give
         // it back to the topmost one.
-        if (global.display.focus_window)
+        const activateTopmost = () => {
+            if (global.display.focus_window)
+                return true;
+
+            const workspace = global.workspace_manager.get_active_workspace();
+            const [window] = global.display.get_tab_list(Meta.TabList.NORMAL, workspace)
+                .filter(w => !w.minimized);
+            if (!window)
+                return false;
+            window.activate(global.get_current_time());
+            return !!global.display.focus_window;
+        };
+
+        if (activateTopmost())
             return;
 
-        const workspace = global.workspace_manager.get_active_workspace();
-        const [window] = global.display.get_tab_list(Meta.TabList.NORMAL, workspace)
-            .filter(w => !w.minimized);
-        if (window)
-            window.activate(global.get_current_time());
+        // Windows with a separate frame (e.g. dialogs of legacy toolkits) are
+        // reparented after the restart and only shown again later, and can't
+        // be focused until then: retry as windows get mapped.
+        let mapId = global.window_manager.connect('map', () => {
+            GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+                if (activateTopmost() && mapId) {
+                    global.window_manager.disconnect(mapId);
+                    mapId = 0;
+                }
+                return GLib.SOURCE_REMOVE;
+            });
+        });
+        GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 15, () => {
+            if (mapId)
+                global.window_manager.disconnect(mapId);
+            mapId = 0;
+            return GLib.SOURCE_REMOVE;
+        });
     }
 
     // setDummyCursorGeometry:
