@@ -30,6 +30,11 @@ const KEY_SIZE = 2;
 const KEY_RELEASE_TIMEOUT = 50;
 const BACKSPACE_WORD_DELETE_THRESHOLD = 50;
 
+// Window (ms) after a real touchscreen event in which pointer and keyboard
+// device changes are assumed to be side effects of that touch (X11
+// touch-to-pointer emulation) or of the OSK's own key injection.
+const TOUCH_SIDE_EFFECT_WINDOW = 500;
+
 const AspectContainer = GObject.registerClass(
 class AspectContainer extends St.Widget {
     _init(params) {
@@ -320,6 +325,17 @@ const Key = GObject.registerClass({
         button.add_action(longPressGesture);
 
         button.connect('clicked', () => {
+            const ev = Clutter.get_current_event();
+
+            // Under X11 a tap on the touchscreen is delivered as touch
+            // events and, a moment later, as an emulated mouse click from
+            // the same touchscreen. The touch already produced this click,
+            // so ignore the emulated one or the key is sent twice.
+            if (ev?.type() === Clutter.EventType.BUTTON_RELEASE &&
+                ev.get_source_device()?.get_device_type() ===
+                    Clutter.InputDeviceType.TOUCHSCREEN_DEVICE)
+                return;
+
             if (this._keyval && button === this.keyButton)
                 this.emit('keyval', this._keyval);
             else if (commitString)
@@ -450,6 +466,17 @@ class FocusTracker extends Signals.EventEmitter {
 
         this._rect = rect;
         this.emit('position-changed');
+    }
+
+    get hasRect() {
+        return !!this._rect;
+    }
+
+    // Seed the position for a tracker created after the focus-in already
+    // happened, without emitting position-changed.
+    setInitialRect(rect) {
+        if (!this._rect)
+            this._rect = rect;
     }
 
     getCurrentRect() {
@@ -931,32 +958,84 @@ export class KeyboardManager extends Signals.EventEmitter {
         this._seat = global.stage.context.get_backend().get_default_seat();
         this._seat.connect('notify::touch-mode', this._syncEnabled.bind(this));
 
+        // Track whether a text field currently has input focus, so that an
+        // OSK created by a touch (after the field's focus-in already
+        // happened) can open for it right away.
+        this._textFocused = false;
+        this._openIdleId = 0;
+        this._lastCursorRect = null;
+        Main.inputMethod.connect('cursor-location-changed',
+            (o, rect) => (this._lastCursorRect = rect));
+        const ibusManager = IBusManager.getIBusManager();
+        ibusManager.connect('focus-in', () => (this._textFocused = true));
+        ibusManager.connect('focus-out', () => (this._textFocused = false));
+        ibusManager.connect('set-cursor-location', (manager, rect) => {
+            /* Valid for X11 clients only */
+            if (Main.inputMethod.currentFocus)
+                return;
+
+            const grapheneRect = new Graphene.Rect();
+            grapheneRect.init(rect.x, rect.y, rect.width, rect.height);
+            this._lastCursorRect = grapheneRect;
+        });
+
         this._lastDevice = null;
+        this._lastTouchTime = 0;
         global.backend.connect('last-device-changed', (backend, device) => {
-            if (device.device_type === Clutter.InputDeviceType.KEYBOARD_DEVICE)
+            const type = device.device_type;
+            const now = GLib.get_monotonic_time() / 1000;
+
+            // Under X11 the master devices ("Virtual core pointer/keyboard",
+            // and the XTEST ones used for synthetic input) only mirror a
+            // physical device or the pointer emulated for a touch, and that
+            // emulated event can arrive well after the touch (the shell is
+            // busy opening the OSK), so no time window is reliable. Real
+            // mouse, touchpad and keyboard use always reports its own
+            // physical device as well.
+            if (device.get_device_name()?.startsWith('Virtual core '))
                 return;
 
-            // Under X11, a touch also moves the core pointer as a side
-            // effect (XInput2 touch-to-pointer emulation happens at the
-            // X server level, independently of any per-window touch
-            // accept/reject decision), which generates its own
-            // last-device-changed for the "Virtual core pointer" device
-            // immediately after the real touchscreen device's own
-            // notification for that same physical touch. Live-traced on
-            // real touchscreen hardware: this raced with
-            // _lastDeviceIsTouchscreen() and made KeyboardManager
-            // destroy the on-screen keyboard within about a second of
-            // creating and showing it - a visible open-then-instantly-
-            // close "flash". The seat's own touch-mode tracking doesn't
-            // have this problem (it stayed stable/correct across every
-            // reproduction), so trust it over a single POINTER_DEVICE
-            // blip that arrives while still in touch mode.
-            if (device.device_type === Clutter.InputDeviceType.POINTER_DEVICE &&
-                this._seat.get_touch_mode())
-                return;
+            if (type === Clutter.InputDeviceType.TOUCHSCREEN_DEVICE) {
+                this._lastTouchTime = now;
 
+                // The text field's focus-in is not repeated for a touch on
+                // an already focused field, so reopen an OSK that was
+                // hidden (e.g. while typing on a real keyboard).
+                if (this._keyboard && !this._keyboard.visible && this._hasTextFocus())
+                    this.open(Main.layoutManager.focusIndex);
+            } else if (type === Clutter.InputDeviceType.KEYBOARD_DEVICE) {
+                // Keys injected by the OSK itself arrive from a virtual
+                // keyboard; only a real keyboard counts as physical input.
+                const injected = this._keyboard?.lastKeyInjectTime ?? 0;
+                if (now - injected < TOUCH_SIDE_EFFECT_WINDOW)
+                    return;
+            } else if (type === Clutter.InputDeviceType.POINTER_DEVICE &&
+                       now - this._lastTouchTime < TOUCH_SIDE_EFFECT_WINDOW) {
+                // Under X11, a touch also moves the core pointer as a side
+                // effect (XInput2 touch-to-pointer emulation happens at the
+                // X server level), which generates its own
+                // last-device-changed for the "Virtual core pointer"
+                // immediately after the touchscreen's own notification for
+                // the same physical touch. Treating it as real pointer input
+                // made the OSK open and instantly close again. A pointer
+                // event this soon after a touch is that emulation; a real
+                // mouse or touchpad later on is genuine physical input.
+                return;
+            }
+
+            // A real keyboard, mouse or touchpad makes _lastDevice
+            // non-touchscreen, which destroys an automatically enabled OSK
+            // until the next touch.
             this._lastDevice = device;
             this._syncEnabled();
+
+            // An OSK forced on by the accessibility setting survives
+            // _syncEnabled(); hide it while the user types on a real
+            // keyboard. It comes back on the next focus-in or swipe.
+            // Mouse/touchpad use is deliberately left alone: mouse-only
+            // users operate the OSK with the pointer.
+            if (type === Clutter.InputDeviceType.KEYBOARD_DEVICE)
+                this._keyboard?.close(true);
         });
 
         const allowedModes = Shell.ActionMode.ALL & ~Shell.ActionMode.LOCK_SCREEN;
@@ -982,6 +1061,10 @@ export class KeyboardManager extends Signals.EventEmitter {
         this._syncEnabled();
     }
 
+    _hasTextFocus() {
+        return this._textFocused || !!Main.inputMethod.currentFocus;
+    }
+
     _lastDeviceIsTouchscreen() {
         if (!this._lastDevice)
             return false;
@@ -1000,10 +1083,24 @@ export class KeyboardManager extends Signals.EventEmitter {
 
         if (enabled && !this._keyboard) {
             this._keyboard = new Keyboard();
+            this._keyboard.seedCursorRect(this._lastCursorRect);
             this._keyboard.connect('visibility-changed', () => {
                 this.emit('visibility-changed');
                 this._bottomDragGesture.enabled = !this._keyboard.visible;
             });
+
+            // Created by a touch: the focus-in that preceded it was missed.
+            // Do not open synchronously: the new Keyboard is still being
+            // attached to the layout. Upstream also opens from an idle.
+            if (autoEnabled && this._hasTextFocus() && !this._openIdleId) {
+                this._openIdleId = GLib.idle_add_once(GLib.PRIORITY_DEFAULT_IDLE, () => {
+                    this._openIdleId = 0;
+                    if (this._keyboard && this._lastDeviceIsTouchscreen())
+                        this.open(Main.layoutManager.focusIndex);
+                });
+                GLib.Source.set_name_by_id(this._openIdleId,
+                    '[gnome-shell] KeyboardManager open new OSK');
+            }
         } else if (!enabled && this._keyboard) {
             this._keyboard.setCursorLocation(null);
             this._keyboard.destroy();
@@ -1109,6 +1206,10 @@ export const Keyboard = GObject.registerClass({
 
     get visible() {
         return this._keyboardVisible && super.visible;
+    }
+
+    get lastKeyInjectTime() {
+        return this._keyboardController.lastKeyInjectTime;
     }
 
     set visible(visible) {
@@ -1624,7 +1725,13 @@ export const Keyboard = GObject.registerClass({
             return;
         }
 
-        this._keyboardController.setOskCompletion(true);
+        // OSK word completion switches IBus to the typing-booster engine.
+        // Under X11 the clients talk to IBus themselves, and having that
+        // engine active while the OSK is shown made it interfere with the
+        // OSK's injected keys, and switching the engine back lost the next
+        // physical key press. Only enable completion on Wayland.
+        if (Meta.is_wayland_compositor())
+            this._keyboardController.setOskCompletion(true);
         this._clearKeyboardRestTimer();
 
         if (immediate) {
@@ -1646,6 +1753,12 @@ export const Keyboard = GObject.registerClass({
             return;
 
         this._relayout();
+
+        // Decide whether the focused window must make room, now that the
+        // OSK height is known, instead of waiting for the next caret move.
+        if (this._focusTracker.hasRect)
+            this._onFocusPositionChanged(this._focusTracker);
+
         this._animateShow();
 
         this._setEmojiActive(false);
@@ -1798,10 +1911,29 @@ export const Keyboard = GObject.registerClass({
 
         frameRect.y = finalY;
 
+        // The OSK may have been destroyed while the window was sliding
+        // back (it now goes away on real keyboard use). Still move the
+        // window, otherwise it jumps back to its pushed up position.
+        if (!this._focusTracker) {
+            window.move_frame(true, frameRect.x, frameRect.y);
+            return;
+        }
+
         this._focusTracker.disconnect(this._windowMovedId);
         window.move_frame(true, frameRect.x, frameRect.y);
         this._windowMovedId = this._focusTracker.connect('window-moved',
             this._onFocusWindowMoving.bind(this));
+    }
+
+    // The keyboardBox only reports the OSK's height once it has been
+    // allocated, which a freshly created OSK has not yet when it opens.
+    _getKeyboardHeight() {
+        return Math.max(Main.layoutManager.keyboardBox.height, this.height);
+    }
+
+    seedCursorRect(rect) {
+        if (rect)
+            this._focusTracker.setInitialRect(rect);
     }
 
     _animateWindow(window, show) {
@@ -1810,7 +1942,7 @@ export const Keyboard = GObject.registerClass({
             return;
 
         const finalY = show
-            ? this._focusWindowStartY - Main.layoutManager.keyboardBox.height
+            ? this._focusWindowStartY - this._getKeyboardHeight()
             : this._focusWindowStartY;
 
         let unmanaged = false;
@@ -1867,7 +1999,7 @@ export const Keyboard = GObject.registerClass({
         const monitor = Main.layoutManager.keyboardMonitor;
 
         if (window && monitor) {
-            const keyboardHeight = Main.layoutManager.keyboardBox.height;
+            const keyboardHeight = this._getKeyboardHeight();
             const keyboardY1 = (monitor.y + monitor.height) - keyboardHeight;
 
             if (this._focusWindow === window) {
@@ -1893,6 +2025,7 @@ class KeyboardController extends Signals.EventEmitter {
 
         const seat = global.stage.context.get_backend().get_default_seat();
         this._virtualDevice = seat.create_virtual_device(Clutter.InputDeviceType.KEYBOARD_DEVICE);
+        this.lastKeyInjectTime = 0;
 
         this._inputSourceManager = InputSourceManager.getInputSourceManager();
         this._inputSourceManager.connectObject(
@@ -2030,11 +2163,13 @@ class KeyboardController extends Signals.EventEmitter {
     }
 
     keyvalPress(keyval) {
+        this.lastKeyInjectTime = GLib.get_monotonic_time() / 1000;
         this._virtualDevice.notify_keyval(Clutter.get_current_event_time() * 1000,
             keyval, Clutter.KeyState.PRESSED);
     }
 
     keyvalRelease(keyval) {
+        this.lastKeyInjectTime = GLib.get_monotonic_time() / 1000;
         this._virtualDevice.notify_keyval(Clutter.get_current_event_time() * 1000,
             keyval, Clutter.KeyState.RELEASED);
     }
