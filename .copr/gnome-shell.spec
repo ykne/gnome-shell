@@ -9,7 +9,7 @@
 
 Name:           gnome-shell
 Epoch:          1
-Version:        50.6
+Version:        50.7
 Release:        %autorelease
 Summary:        Window management and application launching for GNOME
 
